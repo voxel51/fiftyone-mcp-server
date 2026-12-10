@@ -1,0 +1,296 @@
+"""
+Parser for the ``F()`` expression strings accepted by view stage tools.
+
+Filters are written as Python source, e.g. ``F("confidence") > 0.9``.
+The string is parsed into a syntax tree and translated node by node into
+a :class:`fiftyone.core.expressions.ViewExpression`. The supported
+grammar is ``F(...)``, public ``ViewExpression`` methods, operators,
+indexing and JSON-like literals; anything else gets an error message
+that names the unsupported syntax.
+
+| Copyright 2017-2026, Voxel51, Inc.
+| `voxel51.com <https://voxel51.com/>`_
+|
+"""
+
+import ast
+import inspect
+import operator
+
+_FIELD_NAME = "F"
+_MAX_SOURCE_CHARS = 10_000
+
+_BINARY_OPERATORS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+    ast.Pow: operator.pow,
+    ast.BitAnd: operator.and_,
+    ast.BitOr: operator.or_,
+}
+
+_UNARY_OPERATORS = {
+    ast.Invert: operator.invert,
+    ast.USub: operator.neg,
+    ast.UAdd: operator.pos,
+}
+
+_COMPARISONS = {
+    ast.Eq: operator.eq,
+    ast.NotEq: operator.ne,
+    ast.Lt: operator.lt,
+    ast.LtE: operator.le,
+    ast.Gt: operator.gt,
+    ast.GtE: operator.ge,
+}
+
+_LITERAL_TYPES = (str, int, float, bool, type(None))
+
+
+class _Unsupported(ValueError):
+    """The source uses syntax outside the expression grammar."""
+
+
+def parse_view_expression(source):
+    """Builds a ``ViewExpression`` from an ``F()`` expression string.
+
+    Args:
+        source: Python source for one expression, e.g.
+            ``F("label") == "cat"``
+
+    Returns:
+        a :class:`fiftyone.core.expressions.ViewExpression`
+
+    Raises:
+        ValueError: if ``source`` is not a string, does not parse, uses
+            anything outside the expression grammar, or does not produce
+            an expression
+    """
+    if not isinstance(source, str):
+        raise ValueError(
+            "Expected an F() expression string, got %s" % type(source).__name__
+        )
+
+    source = source.strip()
+    if source.startswith("`"):
+        source = source.strip("`").strip()
+
+    if len(source) > _MAX_SOURCE_CHARS:
+        raise ValueError("F() expression is too long")
+
+    from fiftyone.core.expressions import ViewExpression
+
+    try:
+        tree = ast.parse(source, mode="eval")
+        value = _Interpreter().visit(tree.body)
+    except _Unsupported as e:
+        raise ValueError("Invalid F() expression '%s': %s" % (source, e))
+    except (SyntaxError, RecursionError, MemoryError) as e:
+        raise ValueError(
+            "Invalid F() expression '%s': %s" % (source, type(e).__name__)
+        )
+    except Exception as e:
+        raise ValueError("Invalid F() expression '%s': %s" % (source, e))
+
+    if not isinstance(value, ViewExpression):
+        raise ValueError(
+            "Invalid F() expression '%s': it must produce an expression"
+            % source
+        )
+
+    return value
+
+
+class _Interpreter:
+    """Interprets the expression grammar over a parsed syntax tree.
+
+    Every supported node type has a handler. The only name is ``F``, and
+    the only attributes are public ``ViewExpression`` methods.
+    """
+
+    def __init__(self):
+        from fiftyone.core.expressions import ViewExpression, ViewField
+
+        self._expression = ViewExpression
+        self._field = ViewField
+
+    def visit(self, node):
+        handler = getattr(self, "_visit_%s" % type(node).__name__, None)
+        if handler is None:
+            raise _Unsupported("%s is not supported" % type(node).__name__)
+        return handler(node)
+
+    def _is_expression(self, value):
+        return isinstance(value, self._expression)
+
+    def _visit_Constant(self, node):
+        if type(node.value) not in _LITERAL_TYPES:
+            raise _Unsupported(
+                "%s literals are not supported" % type(node.value).__name__
+            )
+        return node.value
+
+    def _visit_List(self, node):
+        return [self._element(e) for e in node.elts]
+
+    def _visit_Tuple(self, node):
+        return tuple(self._element(e) for e in node.elts)
+
+    def _visit_Dict(self, node):
+        out = {}
+        for key, value in zip(node.keys, node.values):
+            if not isinstance(key, ast.Constant) or not isinstance(
+                key.value, str
+            ):
+                raise _Unsupported("dict keys must be string literals")
+            out[key.value] = self.visit(value)
+        return out
+
+    def _element(self, node):
+        if isinstance(node, ast.Starred):
+            raise _Unsupported("unpacking is not supported")
+        return self.visit(node)
+
+    def _visit_UnaryOp(self, node):
+        fcn = _UNARY_OPERATORS.get(type(node.op))
+        if fcn is None:
+            raise _Unsupported(
+                "use ~ rather than 'not' to negate an expression"
+            )
+        operand = self.visit(node.operand)
+        if isinstance(node.op, ast.Invert) and not self._is_expression(
+            operand
+        ):
+            raise _Unsupported("~ applies only to an expression")
+        if not self._is_expression(operand) and not _is_number(operand):
+            raise _Unsupported("a sign applies only to a number or expression")
+        return fcn(operand)
+
+    def _visit_BinOp(self, node):
+        fcn = _BINARY_OPERATORS.get(type(node.op))
+        if fcn is None:
+            raise _Unsupported("operator is not supported")
+        left = self.visit(node.left)
+        right = self.visit(node.right)
+        if not self._is_expression(left) and not self._is_expression(right):
+            # Plain arithmetic between numbers, such as ``1024 * 1024``,
+            # is folded here; everything else needs an expression operand
+            if isinstance(node.op, ast.Pow) or not (
+                _is_number(left) and _is_number(right)
+            ):
+                raise _Unsupported("an operator needs an expression operand")
+        return fcn(left, right)
+
+    def _visit_Compare(self, node):
+        if len(node.ops) != 1:
+            raise _Unsupported("chained comparisons are not supported; use &")
+        fcn = _COMPARISONS.get(type(node.ops[0]))
+        if fcn is None:
+            raise _Unsupported("comparison is not supported; use .is_in()")
+        left = self.visit(node.left)
+        right = self.visit(node.comparators[0])
+        self._require_expression_operand(left, right)
+        return fcn(left, right)
+
+    def _require_expression_operand(self, left, right):
+        if not self._is_expression(left) and not self._is_expression(right):
+            raise _Unsupported("an operator needs an expression operand")
+
+    def _visit_Subscript(self, node):
+        target = self.visit(node.value)
+        if not self._is_expression(target):
+            raise _Unsupported("only an expression can be indexed")
+        return target[self._index(node.slice)]
+
+    def _index(self, node):
+        if isinstance(node, ast.Slice):
+            return slice(
+                self._slice_bound(node.lower),
+                self._slice_bound(node.upper),
+                self._slice_bound(node.step),
+            )
+        return self._slice_bound(node)
+
+    def _slice_bound(self, node):
+        if node is None:
+            return None
+        value = self.visit(node)
+        if isinstance(value, bool) or not (
+            isinstance(value, int) or self._is_expression(value)
+        ):
+            raise _Unsupported("an index must be an integer or expression")
+        return value
+
+    def _visit_Call(self, node):
+        fcn = self._callable(node.func)
+        args = [self._element(a) for a in node.args]
+        kwargs = {}
+        for keyword in node.keywords:
+            if keyword.arg is None:
+                raise _Unsupported("unpacking is not supported")
+            kwargs[keyword.arg] = self.visit(keyword.value)
+        return fcn(*args, **kwargs)
+
+    def _callable(self, node):
+        """Resolves what a call invokes: ``F`` or an expression method."""
+        if isinstance(node, ast.Name):
+            if node.id != _FIELD_NAME:
+                raise _Unsupported("'%s' is not defined" % node.id)
+            return self._field
+
+        if not isinstance(node, ast.Attribute):
+            raise _Unsupported("only F() and expression methods can be called")
+
+        if isinstance(node.value, ast.Name):
+            if node.value.id != _FIELD_NAME:
+                raise _Unsupported("'%s' is not defined" % node.value.id)
+            target = self._field
+        else:
+            target = self.visit(node.value)
+            if not self._is_expression(target):
+                raise _Unsupported(
+                    "methods can be called only on an expression"
+                )
+
+        return self._method(target, node.attr)
+
+    def _method(self, target, name: str):
+        if name.startswith("_"):
+            raise _Unsupported("'%s' is not an expression method" % name)
+
+        # Resolve the method on ``ViewExpression`` itself
+        try:
+            static = inspect.getattr_static(self._expression, name)
+        except AttributeError:
+            raise _Unsupported("'%s' is not an expression method" % name)
+
+        if isinstance(static, staticmethod):
+            return static.__func__
+
+        if not inspect.isfunction(static):
+            raise _Unsupported("'%s' is not an expression method" % name)
+
+        if target is self._field:
+            raise _Unsupported(
+                "'%s' needs an expression, e.g. F('field')" % name
+            )
+
+        return static.__get__(target, type(target))
+
+    def _visit_Name(self, node):
+        if node.id == _FIELD_NAME:
+            raise _Unsupported("F must be called, e.g. F('field')")
+        raise _Unsupported("'%s' is not defined" % node.id)
+
+    def _visit_Attribute(self, node):
+        raise _Unsupported(
+            "attribute access is not supported; call a method, or use "
+            "F('a.b') for an embedded field"
+        )
+
+
+def _is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)

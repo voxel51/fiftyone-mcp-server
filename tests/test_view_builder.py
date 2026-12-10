@@ -9,6 +9,8 @@ Tests for the view builder.
 import pytest
 
 import fiftyone as fo
+from fiftyone import ViewExpression
+from fiftyone import ViewField as F
 
 from fiftyone_mcp.tools.view_builder import (
     build_view,
@@ -89,6 +91,90 @@ class TestEvalExpr:
         """Test that builtins are not accessible."""
         with pytest.raises(ValueError):
             _eval_expr("__import__('os')")
+
+    @pytest.mark.parametrize(
+        "source, expected",
+        [
+            ('F("score") > 0.5', F("score") > 0.5),
+            ('F("score") >= -1', F("score") >= -1),
+            (
+                '(F("category") == "cat") & (F("score") > 0.5)',
+                (F("category") == "cat") & (F("score") > 0.5),
+            ),
+            (
+                '(F("category") == "cat") | ~(F("score") < 0.5)',
+                (F("category") == "cat") | ~(F("score") < 0.5),
+            ),
+            (
+                'F("category").is_in(["cat", "dog"])',
+                F("category").is_in(["cat", "dog"]),
+            ),
+            (
+                'F("detections").filter(F("label") == "cat").length() > 0',
+                F("detections").filter(F("label") == "cat").length() > 0,
+            ),
+            (
+                'F("bounding_box")[2] * F("bounding_box")[3] > 0.25',
+                F("bounding_box")[2] * F("bounding_box")[3] > 0.25,
+            ),
+            ('F("tags")[1:3].length() == 2', F("tags")[1:3].length() == 2),
+            (
+                'F("filepath").ends_with(".jpg", case_sensitive=False)',
+                F("filepath").ends_with(".jpg", case_sensitive=False),
+            ),
+            (
+                'F("metadata.size_bytes") > 1024 * 1024',
+                F("metadata.size_bytes") > 1024 * 1024,
+            ),
+            ("F() > 0.5", F() > 0.5),
+            (
+                'F.any([F("a") > 1, F("b") < 2])',
+                F.any([F("a") > 1, F("b") < 2]),
+            ),
+        ],
+    )
+    def test_matches_python_expression(self, source, expected):
+        """Test that parsed strings match the Python-built expression."""
+        expr = _eval_expr(source)
+        assert isinstance(expr, ViewExpression)
+        assert expr.to_mongo() == expected.to_mongo()
+
+    @pytest.mark.parametrize(
+        "source",
+        [
+            "score > 0.5",
+            "F",
+            'F("score").label',
+            'F("score")._expr',
+            'F("score").to_mongo().keys()',
+            '"a".upper()',
+            "lambda: 1",
+            "[x for x in (1, 2)]",
+            'f"{F}"',
+            'F("a") if True else F("b")',
+            'F(*["a"])',
+            'not F("a")',
+            'F("a") and F("b")',
+            'F("a") in ["x"]',
+            '0 < F("a") < 1',
+            'F("a") == b"x"',
+            "9 ** 9 ** 9",
+            '"abc"[0]',
+            "1",
+            '"label"',
+            "",
+            'F("a"); F("b")',
+        ],
+    )
+    def test_unsupported_syntax(self, source):
+        """Test that syntax outside the F() grammar raises ValueError."""
+        with pytest.raises(ValueError):
+            _eval_expr(source)
+
+    def test_too_long(self):
+        """Test that oversized expressions raise ValueError."""
+        with pytest.raises(ValueError, match="too long"):
+            _eval_expr('F("a") == "%s"' % ("x" * 10000))
 
 
 class TestResolveFieldOrExpr:
