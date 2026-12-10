@@ -16,6 +16,7 @@ that names the unsupported syntax.
 import ast
 import inspect
 import operator
+import re
 
 _FIELD_NAME = "F"
 _MAX_SOURCE_CHARS = 10_000
@@ -48,6 +49,13 @@ _COMPARISONS = {
 }
 
 _LITERAL_TYPES = (str, int, float, bool, type(None))
+
+# ``ViewExpression`` functions that are not part of the string grammar.
+# ``from_ast`` takes a serialized syntax tree rather than ``F()`` source
+_EXCLUDED_METHODS = frozenset({"from_ast"})
+
+# ``sort(key=...)`` takes a field name or ``embedded.field.name``
+_SORT_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*")
 
 
 class _Unsupported(ValueError):
@@ -232,7 +240,19 @@ class _Interpreter:
             if keyword.arg is None:
                 raise _Unsupported("unpacking is not supported")
             kwargs[keyword.arg] = self.visit(keyword.value)
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "sort":
+            self._check_sort_key(args, kwargs)
         return fcn(*args, **kwargs)
+
+    @staticmethod
+    def _check_sort_key(args, kwargs):
+        key = kwargs.get("key", args[0] if args else None)
+        if key is None:
+            return
+        if not isinstance(key, str) or not _SORT_KEY.fullmatch(key):
+            raise _Unsupported(
+                "sort(key=...) must be a field name or embedded.field.name"
+            )
 
     def _callable(self, node):
         """Resolves what a call invokes: ``F`` or an expression method."""
@@ -258,7 +278,7 @@ class _Interpreter:
         return self._method(target, node.attr)
 
     def _method(self, target, name: str):
-        if name.startswith("_"):
+        if name.startswith("_") or name in _EXCLUDED_METHODS:
             raise _Unsupported("'%s' is not an expression method" % name)
 
         # Resolve the method on ``ViewExpression`` itself
@@ -278,7 +298,12 @@ class _Interpreter:
                 "'%s' needs an expression, e.g. F('field')" % name
             )
 
-        return static.__get__(target, type(target))
+        # Bind the receiver's own implementation, as Python dispatch does
+        # (``ViewField`` overrides ``to_mongo()``, for one)
+        impl = inspect.getattr_static(type(target), name, static)
+        if not inspect.isfunction(impl):
+            raise _Unsupported("'%s' is not an expression method" % name)
+        return impl.__get__(target, type(target))
 
     def _visit_Name(self, node):
         if node.id == _FIELD_NAME:
