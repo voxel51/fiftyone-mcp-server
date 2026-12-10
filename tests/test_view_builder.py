@@ -136,6 +136,15 @@ class TestEvalExpr:
                 F("detections").sort("bounding_box.area", reverse=True),
             ),
             ('F("tags").sort()', F("tags").sort()),
+            ('F("tags").sort(numeric=True)', F("tags").sort(numeric=True)),
+            (
+                'F("a").set_field("label", "cat")',
+                F("a").set_field("label", "cat"),
+            ),
+            (
+                'F("a").set_field("meta.label", F("b"))',
+                F("a").set_field("meta.label", F("b")),
+            ),
             (
                 'F("label").map_values({"cat": "feline", "dog": "canine"})',
                 F("label").map_values({"cat": "feline", "dog": "canine"}),
@@ -181,6 +190,9 @@ class TestEvalExpr:
             'F("a").sort(key=1)',
             'F("a").sort(key=F("b"))',
             'F.from_ast({"t": "field", "path": "a"})',
+            'F("a").set_field("not a field", 1)',
+            'F("a").set_field("$x", 1)',
+            'F("a").set_field(1, 1)',
             'F("a") == {"$gt": 1}',
             'F("a").is_in([{"$literal": "x"}])',
             'F("a").if_else({"x": {"$add": [1, 2]}}, 1)',
