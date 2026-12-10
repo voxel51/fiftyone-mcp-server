@@ -136,6 +136,10 @@ class TestEvalExpr:
                 F("detections").sort("bounding_box.area", reverse=True),
             ),
             ('F("tags").sort()', F("tags").sort()),
+            (
+                'F("label").map_values({"cat": "feline", "dog": "canine"})',
+                F("label").map_values({"cat": "feline", "dog": "canine"}),
+            ),
             ('F("a") == F("b").to_mongo()', F("a") == F("b").to_mongo()),
             (
                 'F.any([F("a") > 1, F("b") < 2])',
@@ -177,6 +181,9 @@ class TestEvalExpr:
             'F("a").sort(key=1)',
             'F("a").sort(key=F("b"))',
             'F.from_ast({"t": "field", "path": "a"})',
+            'F("a") == {"$gt": 1}',
+            'F("a").is_in([{"$literal": "x"}])',
+            'F("a").if_else({"x": {"$add": [1, 2]}}, 1)',
             "1",
             '"label"',
             "",

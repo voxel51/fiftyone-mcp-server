@@ -154,6 +154,13 @@ class _Interpreter:
                 key.value, str
             ):
                 raise _Unsupported("dict keys must be string literals")
+            # Operators are written with ``F()`` methods, not as raw
+            # ``$`` keys
+            if key.value.startswith("$"):
+                raise _Unsupported(
+                    "dict keys can't start with '$'; build operators with "
+                    "F() methods"
+                )
             out[key.value] = self.visit(value)
         return out
 
