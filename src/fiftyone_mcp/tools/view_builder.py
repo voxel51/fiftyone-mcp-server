@@ -4,7 +4,8 @@ Dynamic view stage builder for FiftyOne MCP server.
 Accepts JSON stage specifications and builds FiftyOne
 ``DatasetView`` objects using the Python API. Filter expressions
 are written as ``F()`` strings (e.g. ``F("label") == "cat"``) and
-evaluated safely with a restricted namespace.
+parsed into ``ViewExpression`` objects by
+:func:`fiftyone_mcp.tools.expressions.parse_view_expression`.
 
 Upstream from ``claude-agent/agent/view_builder.py``.
 
@@ -14,10 +15,8 @@ Upstream from ``claude-agent/agent/view_builder.py``.
 """
 
 import fiftyone as fo
-from fiftyone import ViewField as F
 
-_EVAL_GLOBALS = {"__builtins__": {}}
-_EVAL_LOCALS = {"F": F}
+from .expressions import parse_view_expression
 
 
 def build_view(dataset, stages):
@@ -55,10 +54,7 @@ def build_view(dataset, stages):
 
 
 def _eval_expr(expr_str):
-    """Evaluate a FiftyOne ``F()`` expression string.
-
-    Only the ``F`` constructor is available in the eval namespace;
-    all Python builtins are disabled.
+    """Build a ``ViewExpression`` from an ``F()`` expression string.
 
     Args:
         expr_str: a Python expression string, e.g.
@@ -68,27 +64,16 @@ def _eval_expr(expr_str):
         a :class:`fiftyone.core.expressions.ViewExpression`
 
     Raises:
-        ValueError: if the expression cannot be evaluated
+        ValueError: if the expression is not supported
     """
-    if not isinstance(expr_str, str):
-        raise ValueError(
-            "Expected an F() expression string, got %s"
-            % type(expr_str).__name__
-        )
-    expr_str = expr_str.strip()
-    if expr_str.startswith("`"):
-        expr_str = expr_str.strip("`")
-    try:
-        return eval(expr_str, _EVAL_GLOBALS, _EVAL_LOCALS)
-    except Exception as e:
-        raise ValueError("Invalid F() expression '%s': %s" % (expr_str, e))
+    return parse_view_expression(expr_str)
 
 
 def _resolve_field_or_expr(value):
-    """Return a field name or evaluated ``F()`` expression.
+    """Return a field name or parsed ``F()`` expression.
 
     Plain strings like ``"uniqueness"`` are returned as-is.
-    Strings starting with ``F(`` are evaluated.
+    Strings starting with ``F(`` are parsed.
 
     Args:
         value: a field name string or ``F()`` expression string
