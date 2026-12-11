@@ -496,6 +496,55 @@ class TestViewOperators:
         with pytest.raises(ValueError, match="Invalid view_stages"):
             _get_view(test_dataset, [stage._serialize()])
 
+    @pytest.mark.parametrize(
+        "cls_name",
+        [
+            "fiftyone.core.stages.Mongo",
+            "fiftyone.core.stages.ViewStage",
+            "fiftyone.core.stages.ViewStageError",
+            "fiftyone.core.stages.etau",
+            "fiftyone.core.stages.NoSuchStage",
+            "fiftyone.core.dataset.Dataset",
+            "collections.OrderedDict",
+            "Match",
+            "",
+            None,
+            5,
+        ],
+    )
+    def test_view_stages_class(self, test_dataset, cls_name):
+        stages = [{"_cls": cls_name, "kwargs": []}]
+        with pytest.raises(ValueError, match="Invalid view_stages"):
+            _get_view(test_dataset, stages)
+
+    def test_view_stages_class_is_not_imported(self, test_dataset):
+        import sys
+
+        name = "tests.view_stage_module_that_is_never_imported"
+        stages = [{"_cls": name + ".Stage", "kwargs": []}]
+        with pytest.raises(ValueError, match="Invalid view_stages"):
+            _get_view(test_dataset, stages)
+
+        assert name not in sys.modules
+
+    def test_view_stages_serialized_mongo(self, test_dataset):
+        stage = fo.Mongo([{"$match": {"score": {"$gt": 0.5}}}])
+        with pytest.raises(ValueError, match="Mongo is not supported"):
+            _get_view(test_dataset, [stage._serialize()])
+
+    @pytest.mark.parametrize(
+        "stages",
+        [
+            [{"_cls": "fiftyone.core.stages.Match", "kwargs": [["x", 1]]}],
+            [{"_cls": "fiftyone.core.stages.Limit"}],
+            ["fiftyone.core.stages.Limit"],
+            {"_cls": "fiftyone.core.stages.Limit", "kwargs": [["n", 1]]},
+        ],
+    )
+    def test_view_stages_not_applied(self, test_dataset, stages):
+        with pytest.raises(ValueError, match="Invalid view_stages"):
+            _get_view(test_dataset, stages)
+
     def test_view_stages_supported(self, test_dataset):
         stage = fo.Match(F("score") > 0.5)
         view = _get_view(test_dataset, [stage._serialize()])

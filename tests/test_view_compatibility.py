@@ -14,6 +14,7 @@ from unittest.mock import MagicMock
 import pytest
 
 import fiftyone as fo
+import fiftyone.core.stages as fos
 from fiftyone import ViewField as F
 
 from fiftyone_mcp.tools.aggregations import (
@@ -23,8 +24,8 @@ from fiftyone_mcp.tools.aggregations import (
 )
 from fiftyone_mcp.tools.expressions import check_view_operators
 from fiftyone_mcp.tools.operations import set_view
-from fiftyone_mcp.tools.samples import tag_samples
-from fiftyone_mcp.tools.utils import _get_view
+from fiftyone_mcp.tools.samples import tag_samples, untag_samples
+from fiftyone_mcp.tools.utils import _check_stage_classes, _get_view
 from fiftyone_mcp.tools.view_builder import _STAGE_BUILDERS, build_view
 
 _DATASET_NAME = "mcp_test_view_compatibility"
@@ -32,6 +33,7 @@ _DATASET_NAME = "mcp_test_view_compatibility"
 _CATEGORIES = ["cat", "dog", "cat", "bird", "dog", "cat", "bird", "dog"]
 _SCORES = [0.1, 0.5, 0.3, 0.9, 0.7, 0.4, 0.8, 0.2]
 _LABELS = ["cat", "dog", "bird"]
+_TAG_COUNTS = {"train": 5, "test": 3}
 
 
 @pytest.fixture(scope="module")
@@ -173,6 +175,10 @@ _PYTHON_VIEWS = {
 }
 
 
+# Views that use the ``Mongo`` stage, which ``view_stages`` does not accept
+_NOT_SERIALIZED = {"mongo", "mongo_group"}
+
+
 class TestPythonViews:
     """Views built with the Python API pass the check unchanged."""
 
@@ -182,7 +188,9 @@ class TestPythonViews:
 
         check_view_operators(view)
 
-    @pytest.mark.parametrize("name", sorted(_PYTHON_VIEWS))
+    @pytest.mark.parametrize(
+        "name", sorted(set(_PYTHON_VIEWS) - _NOT_SERIALIZED)
+    )
     def test_view_stages_round_trip(self, dataset, name):
         expected = _PYTHON_VIEWS[name](dataset)
 
@@ -191,6 +199,28 @@ class TestPythonViews:
         assert view._pipeline() == expected._pipeline()
         assert _ids(view) == _ids(expected)
         assert _detections(view) == _detections(expected)
+
+    @pytest.mark.parametrize("name", sorted(_NOT_SERIALIZED))
+    def test_view_stages_not_serialized(self, dataset, name):
+        """``Mongo`` stages are part of the Python API only."""
+        expected = _PYTHON_VIEWS[name](dataset)
+
+        with pytest.raises(ValueError, match="Mongo is not supported"):
+            _get_view(dataset, expected._serialize())
+
+    def test_every_stage_class_is_serializable(self, dataset):
+        """Every stage class other than ``Mongo`` is accepted by name."""
+        for name, cls in vars(fos).items():
+            if (
+                not isinstance(cls, type)
+                or not issubclass(cls, fos.ViewStage)
+                or cls in (fos.ViewStage, fos.Mongo)
+            ):
+                continue
+
+            _check_stage_classes(
+                [{"_cls": "fiftyone.core.stages." + name, "kwargs": []}]
+            )
 
     def test_view_stages_are_applied(self, dataset):
         """A round trip that fell back to the full dataset would also give
@@ -579,7 +609,8 @@ class TestToolsWithViewStages:
         return view, view._serialize()
 
     @pytest.mark.parametrize(
-        "name", ["match_expr", "match_dict_operators", "sort_array", "mongo"]
+        "name",
+        ["match_expr", "match_dict_operators", "sort_array", "match_tags"],
     )
     def test_count_values(self, dataset, name):
         view, stages = self._stages(dataset, name)
@@ -636,3 +667,43 @@ class TestToolsWithViewStages:
         assert result["data"]["tagged_count"] == len(view)
         assert sorted(tagged) == sorted(_ids(view))
         assert len(tagged) < len(dataset)
+
+    @pytest.mark.parametrize(
+        "stages",
+        [
+            [{"_cls": "fiftyone.core.stages.NoSuchStage", "kwargs": []}],
+            [{"_cls": "fiftyone.core.stages.Limit", "kwargs": [["n", 1]]}, 5],
+            [
+                {
+                    "_cls": "fiftyone.core.stages.Match",
+                    "kwargs": [["no_such_argument", 1]],
+                }
+            ],
+            [
+                {
+                    "_cls": "fiftyone.core.stages.SelectFields",
+                    "kwargs": [["field_names", ["no_such_field"]]],
+                }
+            ],
+            {"_cls": "fiftyone.core.stages.Limit", "kwargs": [["n", 1]]},
+        ],
+    )
+    def test_view_stages_that_cannot_be_applied(self, dataset, stages):
+        """Stages that cannot be applied give an error, not the results
+        for the whole dataset."""
+        tag = "compat_not_tagged"
+
+        try:
+            tagged = tag_samples(None, dataset.name, [tag], view_stages=stages)
+            untagged = untag_samples(
+                None, dataset.name, ["train"], view_stages=stages
+            )
+            counts = count_values(None, dataset.name, "category", stages)
+            assert dataset.count_sample_tags().get(tag, 0) == 0
+            assert dataset.count_sample_tags() == _TAG_COUNTS
+        finally:
+            dataset.untag_samples(tag)
+
+        for result in (tagged, untagged, counts):
+            assert result["success"] is False
+            assert "Invalid view_stages" in result["error"]
