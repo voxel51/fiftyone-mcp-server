@@ -10,6 +10,8 @@ import logging
 
 import fiftyone as fo
 
+from .expressions import check_operators, check_view_operators
+
 logger = logging.getLogger(__name__)
 
 # Runtime modes for MCP tools
@@ -101,17 +103,25 @@ def _get_view(dataset, view_stages=None):
 
     Returns:
         a :class:`fiftyone.core.view.DatasetView`
+
+    Raises:
+        ValueError: if the stages use an unsupported operator
     """
     if not view_stages:
         return dataset.view()
 
+    check_operators(view_stages, "view_stages")
+
     try:
-        return fo.DatasetView._build(dataset, view_stages)
+        view = fo.DatasetView._build(dataset, view_stages)
     except Exception as e:
         logger.warning(
             "Failed to apply view stages, using full dataset: %s", e
         )
         return dataset.view()
+
+    check_view_operators(view)
+    return view
 
 
 _COUNTABLE_FIELD_TYPES = (

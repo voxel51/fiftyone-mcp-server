@@ -16,7 +16,11 @@ Upstream from ``claude-agent/agent/view_builder.py``.
 
 import fiftyone as fo
 
-from .expressions import parse_view_expression
+from .expressions import (
+    check_operators,
+    check_view_operators,
+    parse_view_expression,
+)
 
 
 def build_view(dataset, stages):
@@ -36,6 +40,8 @@ def build_view(dataset, stages):
         ValueError: if a stage type is unknown or a parameter is
             invalid
     """
+    check_operators(stages, "stages")
+
     view = dataset.view()
     for i, spec in enumerate(stages):
         stage_type = spec.get("type", "")
@@ -50,6 +56,8 @@ def build_view(dataset, stages):
         except Exception as e:
             raise ValueError("Stage %d (%s): %s" % (i, stage_type, e))
         view = view.add_stage(stage)
+
+    check_view_operators(view)
     return view
 
 

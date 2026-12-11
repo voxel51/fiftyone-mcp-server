@@ -18,9 +18,9 @@ import fiftyone as fo
 from fiftyone import ViewField as F
 from mcp.types import Tool
 
+from .expressions import check_operators, check_view_operators
 from .utils import APP, format_response, mcp_tool
 from .view_builder import build_view
-
 
 logger = logging.getLogger(__name__)
 
@@ -485,6 +485,7 @@ def set_view(
                     error=("Saved view '%s' not found." % view_name),
                 )
             view = dataset.load_saved_view(view_name)
+            check_view_operators(view)
             trigger = ctx.ops.set_view(view=view)
             result = format_response(
                 {
@@ -498,10 +499,12 @@ def set_view(
         view = dataset.view()
 
         if filters:
+            check_operators(filters, "filters")
             for field, value in filters.items():
                 view = view.match(F(field) == value)
 
         if match:
+            check_operators(match, "match")
             view = view.match(match)
 
         if exists:
@@ -516,6 +519,7 @@ def set_view(
         if sample_ids:
             view = view.select(sample_ids)
 
+        check_view_operators(view)
         trigger = ctx.ops.set_view(view=view)
         result = format_response(
             {
