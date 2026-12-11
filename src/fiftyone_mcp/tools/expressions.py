@@ -16,6 +16,7 @@ that names the unsupported syntax.
 import ast
 import inspect
 import operator
+import re
 
 _FIELD_NAME = "F"
 _MAX_SOURCE_CHARS = 10_000
@@ -48,6 +49,29 @@ _COMPARISONS = {
 }
 
 _LITERAL_TYPES = (str, int, float, bool, type(None))
+
+# ``ViewExpression`` functions that are not part of the string grammar.
+# ``from_ast`` takes a serialized syntax tree rather than ``F()`` source
+_EXCLUDED_METHODS = frozenset({"from_ast"})
+
+# ``sort(key=...)`` takes a field name or ``embedded.field.name``
+_SORT_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*")
+
+# Methods with an argument that names a field, as (keyword, position)
+_FIELD_PATH_ARGUMENTS = {"sort": ("key", 0), "set_field": ("field", 0)}
+
+# Operators that are only available through ``sort()``
+_JS_OPERATORS = frozenset({"$function", "$accumulator", "$where"})
+
+# The ``$function`` body that ``sort()`` generates
+_SORT_FUNCTION = re.compile(
+    r"function\(array\) \{ array\.sort\((?:"
+    r"|\(a, b\) => a - b"
+    r"|\(a, b\) => a\.(?P<k1>[A-Za-z_][A-Za-z0-9_.]*) - b\.(?P=k1)"
+    r"|\(a, b\) => \('' \+ a\.(?P<k2>[A-Za-z_][A-Za-z0-9_.]*)\)"
+    r"\.localeCompare\(b\.(?P=k2)\)"
+    r")\)(?:\.reverse\(\))?; return array; \}"
+)
 
 
 class _Unsupported(ValueError):
@@ -101,7 +125,46 @@ def parse_view_expression(source):
             % source
         )
 
+    _check_operators(value, source)
     return value
+
+
+def _check_operators(expr, source):
+    """Checks the operators in a built expression.
+
+    ``$function`` is supported only as ``sort()`` generates it;
+    ``$accumulator`` and ``$where`` are not supported.
+    """
+    try:
+        pipeline = expr.to_mongo()
+    except Exception as e:
+        raise ValueError("Invalid F() expression '%s': %s" % (source, e))
+
+    stack = [pipeline]
+    while stack:
+        value = stack.pop()
+        if isinstance(value, dict):
+            for key, inner in value.items():
+                if key in _JS_OPERATORS and not _is_sort_function(key, inner):
+                    raise ValueError(
+                        "Invalid F() expression '%s': %s is not supported"
+                        % (source, key)
+                    )
+                stack.append(inner)
+        elif isinstance(value, (list, tuple)):
+            stack.extend(value)
+
+
+def _is_sort_function(key, spec):
+    if key != "$function" or not isinstance(spec, dict):
+        return False
+    body = spec.get("body")
+    return (
+        set(spec) == {"body", "args", "lang"}
+        and spec.get("lang") == "js"
+        and isinstance(body, str)
+        and _SORT_FUNCTION.fullmatch(" ".join(body.split())) is not None
+    )
 
 
 class _Interpreter:
@@ -146,6 +209,13 @@ class _Interpreter:
                 key.value, str
             ):
                 raise _Unsupported("dict keys must be string literals")
+            # Operators are written with ``F()`` methods, not as raw
+            # ``$`` keys
+            if key.value.startswith("$"):
+                raise _Unsupported(
+                    "dict keys can't start with '$'; build operators with "
+                    "F() methods"
+                )
             out[key.value] = self.visit(value)
         return out
 
@@ -232,7 +302,26 @@ class _Interpreter:
             if keyword.arg is None:
                 raise _Unsupported("unpacking is not supported")
             kwargs[keyword.arg] = self.visit(keyword.value)
+        if isinstance(node.func, ast.Attribute):
+            self._check_field_path_argument(node.func.attr, args, kwargs)
         return fcn(*args, **kwargs)
+
+    @staticmethod
+    def _check_field_path_argument(name, args, kwargs):
+        spec = _FIELD_PATH_ARGUMENTS.get(name)
+        if spec is None:
+            return
+        keyword, position = spec
+        value = kwargs.get(
+            keyword, args[position] if len(args) > position else None
+        )
+        if value is None:
+            return
+        if not isinstance(value, str) or not _SORT_KEY.fullmatch(value):
+            raise _Unsupported(
+                "%s(%s=...) must be a field name or embedded.field.name"
+                % (name, keyword)
+            )
 
     def _callable(self, node):
         """Resolves what a call invokes: ``F`` or an expression method."""
@@ -258,7 +347,7 @@ class _Interpreter:
         return self._method(target, node.attr)
 
     def _method(self, target, name: str):
-        if name.startswith("_"):
+        if name.startswith("_") or name in _EXCLUDED_METHODS:
             raise _Unsupported("'%s' is not an expression method" % name)
 
         # Resolve the method on ``ViewExpression`` itself
@@ -278,7 +367,12 @@ class _Interpreter:
                 "'%s' needs an expression, e.g. F('field')" % name
             )
 
-        return static.__get__(target, type(target))
+        # Bind the receiver's own implementation, as Python dispatch does
+        # (``ViewField`` overrides ``to_mongo()``, for one)
+        impl = inspect.getattr_static(type(target), name, static)
+        if not inspect.isfunction(impl):
+            raise _Unsupported("'%s' is not an expression method" % name)
+        return impl.__get__(target, type(target))
 
     def _visit_Name(self, node):
         if node.id == _FIELD_NAME:
