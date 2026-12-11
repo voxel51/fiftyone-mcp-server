@@ -9,6 +9,9 @@ Utility functions for FiftyOne MCP tools.
 import logging
 
 import fiftyone as fo
+import fiftyone.core.stages as fost
+
+from .expressions import check_operators, check_view_operators
 
 logger = logging.getLogger(__name__)
 
@@ -101,17 +104,66 @@ def _get_view(dataset, view_stages=None):
 
     Returns:
         a :class:`fiftyone.core.view.DatasetView`
+
+    Raises:
+        ValueError: if the stages are not supported or cannot be applied
     """
     if not view_stages:
         return dataset.view()
 
+    _check_stage_classes(view_stages)
+    check_operators(view_stages, "view_stages")
+
     try:
-        return fo.DatasetView._build(dataset, view_stages)
+        view = fo.DatasetView._build(dataset, view_stages)
     except Exception as e:
-        logger.warning(
-            "Failed to apply view stages, using full dataset: %s", e
+        raise ValueError("Invalid view_stages: %s" % e)
+
+    check_view_operators(view)
+    return view
+
+
+def _check_stage_classes(view_stages):
+    """Checks that every serialized stage names a supported view stage.
+
+    Supported stages are the :class:`fiftyone.core.stages.ViewStage`
+    subclasses defined in :mod:`fiftyone.core.stages`, other than
+    :class:`fiftyone.core.stages.Mongo`. The class is looked up by name in
+    that module; no other module is imported.
+
+    Args:
+        view_stages: a list of serialized view stage dicts
+
+    Raises:
+        ValueError: if a stage is not supported
+    """
+    if not isinstance(view_stages, (list, tuple)):
+        raise ValueError(
+            "Invalid view_stages: expected a list of serialized view stages"
         )
-        return dataset.view()
+
+    for stage in view_stages:
+        cls_name = stage.get("_cls") if isinstance(stage, dict) else None
+        if not _is_supported_stage(cls_name):
+            raise ValueError(
+                "Invalid view_stages: %s is not supported" % (cls_name,)
+            )
+
+
+def _is_supported_stage(cls_name):
+    if not isinstance(cls_name, str):
+        return False
+
+    module_name, _, name = cls_name.rpartition(".")
+    if module_name != fost.__name__:
+        return False
+
+    cls = vars(fost).get(name)
+    return (
+        isinstance(cls, type)
+        and issubclass(cls, fost.ViewStage)
+        and cls not in (fost.ViewStage, fost.Mongo)
+    )
 
 
 _COUNTABLE_FIELD_TYPES = (

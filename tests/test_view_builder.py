@@ -6,12 +6,20 @@ Tests for the view builder.
 |
 """
 
+from unittest.mock import MagicMock
+
 import pytest
 
 import fiftyone as fo
 from fiftyone import ViewExpression
 from fiftyone import ViewField as F
 
+from fiftyone_mcp.tools.expressions import (
+    check_operators,
+    check_view_operators,
+)
+from fiftyone_mcp.tools.operations import set_view
+from fiftyone_mcp.tools.utils import _get_view
 from fiftyone_mcp.tools.view_builder import (
     build_view,
     _eval_expr,
@@ -402,3 +410,183 @@ class TestBuildView:
         )
         scores = view.values("score")
         assert scores == sorted(scores)
+
+
+_FUNCTION = {"body": "function() { return true; }", "args": [], "lang": "js"}
+
+_SORT_FUNCTION = {
+    "body": "function(array) { array.sort((a, b) => a - b); return array; }",
+    "args": ["$scores"],
+    "lang": "js",
+}
+
+
+class TestCheckOperators:
+    """Tests for the operators accepted in view inputs."""
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            {"category": "cat"},
+            {"score": {"$gt": 0.5}},
+            {"$expr": {"$gt": ["$score", 0.5]}},
+            {"$and": [{"category": "cat"}, {"score": {"$lt": 1}}]},
+            [{"type": "Match", "filter": 'F("score") > 0.5'}],
+            [{"type": "MapLabels", "field": "gt", "map": {"cat": "feline"}}],
+            {"$expr": {"$function": _SORT_FUNCTION}},
+            None,
+            "category",
+        ],
+    )
+    def test_supported(self, value):
+        check_operators(value, "match")
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            {"$where": "true"},
+            {"$and": [{"category": "cat"}, {"$where": "true"}]},
+            {"$expr": {"$function": _FUNCTION}},
+            {"$expr": {"$eq": [{"$function": _FUNCTION}, True]}},
+            {"category": {"$function": _FUNCTION}},
+            {"$function": dict(_SORT_FUNCTION, extra=1)},
+            {"$function": "function() {}"},
+            [{"$group": {"_id": None, "n": {"$accumulator": {}}}}],
+            [{"type": "SortBy", "field_or_expr": {"$function": _FUNCTION}}],
+            [{"type": "SelectBy", "field": "a", "values": [{"$where": "1"}]}],
+            [
+                {
+                    "_cls": "fiftyone.core.stages.Mongo",
+                    "kwargs": [["pipeline", [{"$match": {"$where": "true"}}]]],
+                }
+            ],
+            ({"$where": "true"},),
+        ],
+    )
+    def test_unsupported(self, value):
+        with pytest.raises(ValueError, match="is not supported"):
+            check_operators(value, "match")
+
+    def test_error_names_input_and_operator(self):
+        with pytest.raises(ValueError, match=r"Invalid match: \$where"):
+            check_operators({"$where": "true"}, "match")
+
+
+class TestViewOperators:
+    """Tests that views are built only from supported operators."""
+
+    def test_stage_spec(self, test_dataset):
+        stages = [
+            {"type": "SortBy", "field_or_expr": {"$function": _FUNCTION}}
+        ]
+        with pytest.raises(ValueError, match="is not supported"):
+            build_view(test_dataset, stages)
+
+    def test_built_view(self, test_dataset):
+        view = test_dataset.mongo([{"$match": {"$where": "true"}}])
+        with pytest.raises(ValueError, match=r"Invalid view: \$where"):
+            check_view_operators(view)
+
+    def test_built_view_supported(self, test_dataset):
+        view = test_dataset.match(F("score") > 0.5).sort_by("score")
+        check_view_operators(view)
+
+    def test_view_stages(self, test_dataset):
+        stage = fo.Mongo([{"$match": {"$where": "true"}}])
+        with pytest.raises(ValueError, match="Invalid view_stages"):
+            _get_view(test_dataset, [stage._serialize()])
+
+    @pytest.mark.parametrize(
+        "cls_name",
+        [
+            "fiftyone.core.stages.Mongo",
+            "fiftyone.core.stages.ViewStage",
+            "fiftyone.core.stages.ViewStageError",
+            "fiftyone.core.stages.etau",
+            "fiftyone.core.stages.NoSuchStage",
+            "fiftyone.core.dataset.Dataset",
+            "collections.OrderedDict",
+            "Match",
+            "",
+            None,
+            5,
+        ],
+    )
+    def test_view_stages_class(self, test_dataset, cls_name):
+        stages = [{"_cls": cls_name, "kwargs": []}]
+        with pytest.raises(ValueError, match="Invalid view_stages"):
+            _get_view(test_dataset, stages)
+
+    def test_view_stages_class_is_not_imported(self, test_dataset):
+        import sys
+
+        name = "tests.view_stage_module_that_is_never_imported"
+        stages = [{"_cls": name + ".Stage", "kwargs": []}]
+        with pytest.raises(ValueError, match="Invalid view_stages"):
+            _get_view(test_dataset, stages)
+
+        assert name not in sys.modules
+
+    def test_view_stages_serialized_mongo(self, test_dataset):
+        stage = fo.Mongo([{"$match": {"score": {"$gt": 0.5}}}])
+        with pytest.raises(ValueError, match="Mongo is not supported"):
+            _get_view(test_dataset, [stage._serialize()])
+
+    @pytest.mark.parametrize(
+        "stages",
+        [
+            [{"_cls": "fiftyone.core.stages.Match", "kwargs": [["x", 1]]}],
+            [{"_cls": "fiftyone.core.stages.Limit"}],
+            ["fiftyone.core.stages.Limit"],
+            {"_cls": "fiftyone.core.stages.Limit", "kwargs": [["n", 1]]},
+        ],
+    )
+    def test_view_stages_not_applied(self, test_dataset, stages):
+        with pytest.raises(ValueError, match="Invalid view_stages"):
+            _get_view(test_dataset, stages)
+
+    def test_view_stages_supported(self, test_dataset):
+        stage = fo.Match(F("score") > 0.5)
+        view = _get_view(test_dataset, [stage._serialize()])
+        assert len(view) == 5
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"match": {"$where": "true"}},
+            {"match": {"$expr": {"$function": _FUNCTION}}},
+            {"filters": {"category": {"$function": _FUNCTION}}},
+        ],
+    )
+    def test_set_view(self, test_dataset, kwargs):
+        ctx = MagicMock()
+        ctx.dataset = test_dataset
+
+        result = set_view(ctx, **kwargs)
+
+        assert result["success"] is False
+        assert "is not supported" in result["error"]
+        ctx.ops.set_view.assert_not_called()
+
+    def test_set_view_supported(self, test_dataset):
+        ctx = MagicMock()
+        ctx.dataset = test_dataset
+
+        result = set_view(
+            ctx, match={"score": {"$gt": 0.5}}, filters={"category": "cat"}
+        )
+
+        assert result["success"] is True
+        assert result["data"]["num_samples"] == 1
+
+    def test_set_view_saved_view(self, test_dataset):
+        view = test_dataset.mongo([{"$match": {"$where": "true"}}])
+        test_dataset.save_view("saved", view)
+
+        ctx = MagicMock()
+        ctx.dataset = test_dataset
+
+        result = set_view(ctx, view_name="saved")
+
+        assert result["success"] is False
+        ctx.ops.set_view.assert_not_called()

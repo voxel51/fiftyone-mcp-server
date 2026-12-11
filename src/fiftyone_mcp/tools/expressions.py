@@ -129,30 +129,70 @@ def parse_view_expression(source):
     return value
 
 
-def _check_operators(expr, source):
-    """Checks the operators in a built expression.
+def check_operators(value, name):
+    """Checks the operators in a view input, such as a match dict, a list
+    of stage specifications or a list of serialized view stages.
 
     ``$function`` is supported only as ``sort()`` generates it;
     ``$accumulator`` and ``$where`` are not supported.
+
+    Args:
+        value: a JSON-like value
+        name: the name of the input, for the error message
+
+    Raises:
+        ValueError: if ``value`` uses an unsupported operator
     """
+    key = _unsupported_operator(value)
+    if key is not None:
+        raise ValueError("Invalid %s: %s is not supported" % (name, key))
+
+
+def check_view_operators(view):
+    """Checks the operators in the pipeline of a built view.
+
+    Views are built from several kinds of input. This checks the result,
+    whichever input it came from.
+
+    Args:
+        view: a :class:`fiftyone.core.view.DatasetView`
+
+    Raises:
+        ValueError: if the view uses an unsupported operator
+    """
+    key = _unsupported_operator(view._pipeline())
+    if key is not None:
+        raise ValueError("Invalid view: %s is not supported" % key)
+
+
+def _check_operators(expr, source):
+    """Checks the operators in a built expression."""
     try:
         pipeline = expr.to_mongo()
     except Exception as e:
         raise ValueError("Invalid F() expression '%s': %s" % (source, e))
 
-    stack = [pipeline]
+    key = _unsupported_operator(pipeline)
+    if key is not None:
+        raise ValueError(
+            "Invalid F() expression '%s': %s is not supported" % (source, key)
+        )
+
+
+def _unsupported_operator(value):
+    """Returns the first unsupported operator in ``value``, or ``None``."""
+    stack = [value]
     while stack:
         value = stack.pop()
         if isinstance(value, dict):
             for key, inner in value.items():
                 if key in _JS_OPERATORS and not _is_sort_function(key, inner):
-                    raise ValueError(
-                        "Invalid F() expression '%s': %s is not supported"
-                        % (source, key)
-                    )
+                    return key
                 stack.append(inner)
-        elif isinstance(value, (list, tuple)):
+        elif isinstance(value, (list, tuple, set, frozenset)):
             stack.extend(value)
+
+    return None
 
 
 def _is_sort_function(key, spec):
